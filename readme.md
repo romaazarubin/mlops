@@ -49,6 +49,38 @@ API endpoint доступен  по ссылке `http://127.0.0.1:5000/api/numb
 ## Сбор данных
 Для сбора данных используем [Instant data scraper](https://chromewebstore.google.com/detail/instant-data-scraper/ofaokhiedipichpaobibbnahnkdoiiah?pli=1)
 
+### Семинар 2. Версионирование данных с DVC
+
+Для проекта используется готовый CSV [Russian_apartment_price на Hugging Face](https://huggingface.co/datasets/zect7/Russian_apartment_price). В карточке набора указаны 4000 объектов из пяти городов и период 2025–2026 гг. Способ получения цен автором не детализирован, поэтому набор используется для учебного эксперимента.
+
+Исходный файл `data/main_data.csv` отслеживается через `data.dvc`. В `dvc.yaml` описан этап `prepare`, а в `dvc.lock` сохранены контрольные суммы его входов и результатов. Предобработка приводит названия столбцов к формату проекта, удаляет точные дубликаты CSV, проверяет числовые признаки и формирует `features/raw_features.csv` и `features/train_features.csv`. Для обучения используются семь признаков в порядке `service/predict.py` и столбец `price`. После обработки осталось 4000 строк.
+
+Хранилище DVC `storage` расположено в локальной папке `.dvc-storage/`. После первоначального `dvc push` данные и результаты можно восстановить с помощью `dvc pull`. Для Git сохраняются конфигурация, метаданные DVC и код.
+
+Для запуска из корня проекта в активированном окружении с зависимостями из `requirements.txt`:
+
+```bash
+dvc config --local core.site_cache_dir "$PWD/.dvc/tmp/site-cache"
+dvc pull
+dvc repro
+dvc status
+```
+
+При проверке в новом клоне на том же компьютере укажите путь к существующему хранилищу через `dvc remote modify --local storage url <абсолютный-путь-к-.dvc-storage>`.
+
+Чтобы восстановить набор на другом компьютере без доступа к локальному хранилищу, скачайте зафиксированную ревизию источника и проверьте контрольную сумму:
+
+```bash
+mkdir -p data
+curl -fL 'https://huggingface.co/datasets/zect7/Russian_apartment_price/resolve/d01e8ad71495724888cbf0a382734c255836af5f/main_data.csv' -o data/main_data.csv
+shasum -a 256 data/main_data.csv
+dvc config --local core.site_cache_dir "$PWD/.dvc/tmp/site-cache"
+dvc add data
+dvc repro
+dvc push
+```
+
+SHA-256 файла: `43998c7857ddfbd81fc27a5d03d9b300bf705371d7101cb78454296772f9c9ce`. При восстановлении этой ревизии метаданные `data.dvc` совпадут с сохранёнными в Git.
 
 ### Признаки
 Используемые данные включают следующие характеристики:

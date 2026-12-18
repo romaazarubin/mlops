@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import re
 import glob
@@ -109,11 +111,46 @@ def process_excel_file(path: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def process_csv_file(path: str) -> pd.DataFrame:
+    """Приводит набор Russian_apartment_price к формату сырых признаков."""
+    data = pd.read_csv(path).drop_duplicates()
+    result = data.rename(columns={"m2": "area", "all_floor": "total_floors", "real_price": "price"})
+    result = result[["rooms", "area", "floor", "total_floors", "price"]].copy()
+    source = os.path.basename(path)
+    # В исходном CSV нет ID объявления, поэтому используем номер строки файла.
+    result["id"] = [f"{source}:{index + 2}" for index in result.index]
+    result["source_file"] = source
+    return result
+
+
+def prepare_training_features(data: pd.DataFrame) -> pd.DataFrame:
+    """Формирует тот же набор признаков, который передаёт модели Flask API."""
+    columns = ["rooms", "area", "floor", "total_floors", "price"]
+    values = data[columns].apply(pd.to_numeric, errors="coerce").dropna()
+    values = values[(values["area"] > 0) & (values["price"] > 0) & (values["rooms"] >= 0)]
+    values = values[(values["floor"] >= 1) & (values["floor"] <= values["total_floors"])]
+    for column in ("rooms", "floor", "total_floors"):
+        values = values[values[column] % 1 == 0]
+    if values.empty:
+        raise ValueError("После проверок не осталось данных для обучения")
+
+    return pd.DataFrame({
+        "total_meters": values["area"],
+        "floors_count": values["total_floors"].astype(int),
+        "rooms_1": (values["rooms"] == 1).astype(int),
+        "rooms_2": (values["rooms"] == 2).astype(int),
+        "rooms_3": (values["rooms"] == 3).astype(int),
+        "first_floor": (values["floor"] == 1).astype(int),
+        "last_floor": (values["floor"] == values["total_floors"]).astype(int),
+        "price": values["price"],
+    })
+
+
 def main(folder: str, out_dir: str = "features",
          out_name: str = "raw_features.csv"):
-    files = glob.glob(os.path.join(folder, "*.xls*"))
+    files = sorted(glob.glob(os.path.join(folder, "*.xls*")) + glob.glob(os.path.join(folder, "*.csv")))
     if not files:
-        print(f"В папке '{folder}' не найдено Excel-файлов.")
+        print(f"В папке '{folder}' не найдено файлов Excel или CSV.")
         return
 
     os.makedirs(out_dir, exist_ok=True)
@@ -122,7 +159,7 @@ def main(folder: str, out_dir: str = "features",
     for f in files:
         print(f"Обработка: {f}")
         try:
-            df = process_excel_file(f)
+            df = process_csv_file(f) if f.lower().endswith(".csv") else process_excel_file(f)
             print(f"  → извлечено записей: {len(df)}")
             if not df.empty:
                 all_frames.append(df)
@@ -146,6 +183,10 @@ def main(folder: str, out_dir: str = "features",
     combined_path = os.path.join(out_dir, out_name)
     result.to_csv(combined_path, index=False, encoding="utf-8-sig")
     print(f"\nИтого сохранено {len(result)} строк в '{combined_path}'")
+    train_path = os.path.join(out_dir, "train_features.csv")
+    training = prepare_training_features(result)
+    training.to_csv(train_path, index=False)
+    print(f"Для обучения подготовлено {len(training)} строк в '{train_path}'")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+stages:
+  prepare:
+    cmd: python preprocess.py
+    deps:
+    - data
+    - preprocess.py
+    outs:
+    - features/raw_features.csv
+    - features/train_features.csv

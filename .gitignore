@@ -4,3 +4,7 @@ data/
 features/
 mlruns/
 *.db
+/.venv/
+/.venv312/
+/.dvc-storage/
+/data
