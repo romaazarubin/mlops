@@ -1,4 +1,4 @@
 [core]
-    remote = myremote
-['remote "myremote"']
-    url = C:\Users\ailabintsev\tmp\dvcstore
+    remote = storage
+['remote "storage"']
+    url = ../.dvc-storage
