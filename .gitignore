@@ -3,6 +3,7 @@
 data/
 features/
 mlruns/
+mlartifacts/
 *.db
 /.venv/
 /.venv312/

@@ -1,20 +1,22 @@
-"""
-train_linear.py — обучение линейной регрессии на подготовленных 7 фичах
-с автоматическим трекингом экспериментов в MLflow и назначением champion.
-"""
+"""Сравнение моделей оценки квартиры и регистрация лучшей в MLflow."""
 
+import hashlib
 import os
+import subprocess
 import tempfile
+from pathlib import Path
 
 import mlflow
 import mlflow.sklearn
 from mlflow.tracking import MlflowClient
 import numpy as np
 import pandas as pd
+import yaml
 from sklearn.compose import TransformedTargetRegressor
+from sklearn.dummy import DummyRegressor
 from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error, mean_absolute_percentage_error, mean_squared_error, r2_score
+from sklearn.model_selection import KFold, cross_val_predict, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -35,13 +37,17 @@ FEATURE_COLS = [
 ]
 
 PARAMS = {
-    "model": "ridge",          # "linear" | "ridge"
-    "alpha": 100,              # только для ridge
     "test_size": 0.2,
     "random_state": 42,
-    "log_target": True,        # обучать на log1p(price), предсказывать в рублях
 }
 
+CANDIDATES = {
+    "baseline_const": {"model": "constant", "value": 10_000_000},
+    "baseline_median": {"model": "median"},
+    "linear": {"model": "linear", "log_target": True},
+    "ridge": {"model": "ridge", "alpha": 100, "log_target": True},
+}
+CV_FOLDS = 5
 EXPERIMENT_NAME = "domclick_price_regression"
 REGISTERED_MODEL_NAME = "LinReg"
 CHAMPION_TAG = "champion"
@@ -66,9 +72,7 @@ def load_data(path: str) -> pd.DataFrame:
     df = df.dropna()
     df = df[(df[TARGET_COL] > 0) & (df["total_meters"] > 0) & (df["floors_count"] >= 1)]
 
-    # Отсекаем явные выбросы по цене (1%–99% квантили)
-    q_low, q_high = df[TARGET_COL].quantile([0.01, 0.99])
-    df = df[(df[TARGET_COL] >= q_low) & (df[TARGET_COL] <= q_high)]
+    df = df[np.isfinite(df).all(axis=1)]
     print(f"После чистки: {len(df)} (удалено {before - len(df)})")
 
     if len(df) < 50:
@@ -87,8 +91,12 @@ def load_data(path: str) -> pd.DataFrame:
 
 # ----------------------------- Модель -----------------------------
 def build_model(params: dict):
+    if params["model"] == "constant":
+        return DummyRegressor(strategy="constant", constant=params["value"])
+    if params["model"] == "median":
+        return DummyRegressor(strategy="median")
     if params["model"] == "ridge":
-        reg = Ridge(alpha=params["alpha"], random_state=params["random_state"])
+        reg = Ridge(alpha=params["alpha"], random_state=PARAMS["random_state"])
     else:
         reg = LinearRegression()
 
@@ -111,8 +119,31 @@ def evaluate(y_true, y_pred) -> dict:
     return {
         "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
         "mae": float(mean_absolute_error(y_true, y_pred)),
+        "mape_percent": float(mean_absolute_percentage_error(y_true, y_pred) * 100),
         "r2": float(r2_score(y_true, y_pred)),
     }
+
+
+def data_tags() -> dict:
+    raw_pointer = yaml.safe_load(Path("data.dvc").read_text(encoding="utf-8"))
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    return {
+        "git_commit": revision,
+        "dvc_data_md5": raw_pointer["outs"][0]["md5"],
+        "train_features_sha256": hashlib.sha256(Path(DATA_PATH).read_bytes()).hexdigest(),
+    }
+
+
+def log_predictions(X, y, predictions):
+    with tempfile.TemporaryDirectory() as tmp:
+        pred_path = os.path.join(tmp, "test_predictions.csv")
+        pd.DataFrame({
+            **{c: X[c].values for c in FEATURE_COLS},
+            "y_true": y.values,
+            "y_pred": predictions,
+            "abs_error": np.abs(y.values - predictions),
+        }).to_csv(pred_path, index=False)
+        mlflow.log_artifact(pred_path, artifact_path="predictions")
 
 
 # ----------------------------- Обучение -----------------------------
@@ -130,79 +161,63 @@ def train():
         random_state=PARAMS["random_state"],
     )
 
-    model = build_model(PARAMS)
+    cv = KFold(n_splits=CV_FOLDS, shuffle=True, random_state=PARAMS["random_state"])
+    tags = data_tags()
+    results = {}
 
-    with mlflow.start_run(run_name=f"{PARAMS['model']}_alpha={PARAMS['alpha']}") as run:
-        mlflow.log_params({
-            "model": PARAMS["model"],
-            "alpha": PARAMS["alpha"],
-            "test_size": PARAMS["test_size"],
-            "random_state": PARAMS["random_state"],
-            "log_target": PARAMS["log_target"],
-            "n_samples": len(df),
-            "n_train": len(X_train),
-            "n_test": len(X_test),
-            "features": ",".join(FEATURE_COLS),
-        })
+    for name, params in CANDIDATES.items():
+        model = build_model(params)
+        with mlflow.start_run(run_name=name, tags=tags) as run:
+            mlflow.log_params({
+                **params,
+                **PARAMS,
+                "cv_folds": CV_FOLDS,
+                "n_samples": len(df),
+                "n_train": len(X_train),
+                "n_test": len(X_test),
+                "features": ",".join(FEATURE_COLS),
+            })
+            cv_predictions = cross_val_predict(model, X_train, y_train, cv=cv)
+            cv_metrics = evaluate(y_train, cv_predictions)
+            mlflow.log_metrics({f"cv_{k}": v for k, v in cv_metrics.items()})
 
-        model.fit(X_train, y_train)
+            model.fit(X_train, y_train)
+            train_metrics = evaluate(y_train, model.predict(X_train))
+            mlflow.log_metrics({f"train_{k}": v for k, v in train_metrics.items()})
 
-        y_pred_train = model.predict(X_train)
-        y_pred_test = model.predict(X_test)
+            model_info = mlflow.sklearn.log_model(
+                sk_model=model,
+                artifact_path="model",
+                input_example=X_train.head(3),
+            )
+            results[name] = {"run_id": run.info.run_id, "model": model,
+                             "uri": model_info.model_uri, "cv_mae": cv_metrics["mae"]}
+            print(f"{name}: cv_mae={cv_metrics['mae']:,.0f} руб.", flush=True)
 
-        train_metrics = evaluate(y_train, y_pred_train)
-        test_metrics = evaluate(y_test, y_pred_test)
+    # Выбор по кросс-валидации до просмотра отложенной выборки.
+    selected = min(results, key=lambda name: results[name]["cv_mae"])
+    # Финально проверяем выбранную модель и медианный baseline.
+    for name in dict.fromkeys((selected, "baseline_median")):
+        result = results[name]
+        predictions = result["model"].predict(X_test)
+        metrics = evaluate(y_test, predictions)
+        result["test_mae"] = metrics["mae"]
+        with mlflow.start_run(run_id=result["run_id"]):
+            mlflow.log_metrics({f"test_{k}": v for k, v in metrics.items()})
+            log_predictions(X_test, y_test, predictions)
+        print(f"{name}: test_mae={metrics['mae']:,.0f} руб.", flush=True)
 
-        mlflow.log_metrics({f"train_{k}": v for k, v in train_metrics.items()})
-        mlflow.log_metrics({f"test_{k}": v for k, v in test_metrics.items()})
+    if results[selected]["test_mae"] >= results["baseline_median"]["test_mae"]:
+        selected = "baseline_median"
 
-        print("\nМетрики на train:", train_metrics)
-        print("Метрики на test: ", test_metrics)
-
-        fitted_pipe = model.regressor_ if PARAMS["log_target"] else model
-        reg = fitted_pipe.named_steps["regressor"]
-        if hasattr(reg, "coef_"):
-            coefs = dict(zip(
-                FEATURE_COLS, map(float, reg.coef_), strict=False))
-            mlflow.log_dict(coefs, "coefficients.json")
-            print("Коэффициенты (на стандартизованных признаках):", coefs)
-
-        model_info = mlflow.sklearn.log_model(
-            sk_model=model,
-            artifact_path="model",
-            input_example=X_test.head(3),
-            registered_model_name=REGISTERED_MODEL_NAME,
-        )
-
-        # Назначаем новой версии алиас и тег champion
-        client = MlflowClient()
-        version = model_info.registered_model_version
-        client.set_registered_model_alias(
-            name=REGISTERED_MODEL_NAME,
-            alias=CHAMPION_TAG,
-            version=version,
-        )
-        client.set_model_version_tag(
-            name=REGISTERED_MODEL_NAME,
-            version=version,
-            key="stage",
-            value=CHAMPION_TAG,
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pred_path = os.path.join(tmp, "test_predictions.csv")
-            pd.DataFrame({
-                **{c: X_test[c].values for c in FEATURE_COLS},
-                "y_true": y_test.values,
-                "y_pred": y_pred_test,
-                "abs_error": np.abs(y_test.values - y_pred_test),
-            }).to_csv(pred_path, index=False)
-            mlflow.log_artifact(pred_path, artifact_path="predictions")
-
-        print(f"\nMLflow run_id: {run.info.run_id}")
-        print(f"""Модель '{REGISTERED_MODEL_NAME}'
-        v{version}
-        зарегистрирована с тегом/алиасом '{CHAMPION_TAG}'.""")
+    winner = results[selected]
+    version = mlflow.register_model(winner["uri"], REGISTERED_MODEL_NAME).version
+    client = MlflowClient()
+    client.set_registered_model_alias(REGISTERED_MODEL_NAME, CHAMPION_TAG, version)
+    client.set_model_version_tag(REGISTERED_MODEL_NAME, version, "model_type", selected)
+    with mlflow.start_run(run_id=winner["run_id"]):
+        mlflow.set_tag("selection", CHAMPION_TAG)
+    print(f"Champion: {selected}, {REGISTERED_MODEL_NAME} v{version}, run_id={winner['run_id']}", flush=True)
 
 
 if __name__ == "__main__":
